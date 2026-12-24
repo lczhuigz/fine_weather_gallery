@@ -32,10 +32,11 @@
 | --- | --- |
 | `photos/` | 唯一照片输入源，约定 `photos/<年份>/<地点>/<标题>.<ext>`；以 `_` 或 `.` 开头的目录/文件（如 `photos/_drafts/`）会被构建跳过 |
 | `photos/gallery.json` | 唯一照片元数据与文案文件（键为相对 `photos/` 的 POSIX 路径 `/`） |
-| `scripts/gallery-core.mjs` | 扫描 `photos/`、读取 EXIF、生成缩略图（宽 800）/ 大图（宽 2560）WebP 与 blurhash、产出 `public/generated/manifest.json`、同步清理 `gallery.json` |
+| `scripts/gallery-core.mjs` | 扫描 `photos/`、读取 EXIF（拍摄时间与 GPS）、生成缩略图（宽 800）/ 大图（宽 2560）WebP 与 blurhash、产出 `public/generated/manifest.json`、同步清理 `gallery.json` |
+| `scripts/gallery-geo.mjs` | EXIF GPS → 中文地名（省 + 市 + 区/县），使用 OpenStreetMap Nominatim（免 Key）、带 `.cache/gallery-geo.json` 缓存、1.1s 限流及离线/CI 熔断 |
 | `scripts/gallery-cli.mjs` | 命令行入口（支持默认增量、`--force`、`--clean`） |
 | `scripts/vite-plugin-gallery.mjs` | 提供 `virtual:gallery` 与 dev 模式监听自动重建 |
-| `scripts/vite-plugin-admin.mjs` | 仅在 `pnpm dev` 挂载的本地上传接口（`/__gallery/photos`、`/__gallery/finalize`） |
+| `scripts/vite-plugin-admin.mjs` | 仅在 `pnpm dev` 挂载的本地上传接口（`/__gallery/photos`、`/__gallery/geocode`、`/__gallery/finalize`） |
 | `src/gallery.config.js` | 站点级配置（标题、简介、作者、仓库地址、分页大小、可选表情回应） |
 | `src/components/` | `FineWeatherGalleryView.vue`、`ImageCard.vue`、`ImageDetail.vue` |
 | `src/admin/AdminApp.vue` | 本地 `/admin` 照片上传管理页 |
@@ -58,7 +59,7 @@
   - 年份：`gallery.json.date` → 目录年份 → EXIF 年份 → 文件名日期 → 文件修改时间
   - 完整日期：`gallery.json.date`（含月日）→ 同年 EXIF → 同年文件名日期 → 仅年份
   - 标题：`gallery.json.title` → 文件名
-  - 地点：`gallery.json.location` → 目录名
+  - 地点：`gallery.json.location` → 目录名 → EXIF GPS 逆地理编码（省 + 市 + 区/县；仅本地联网解析并缓存到 `.cache/gallery-geo.json`，CI/Vercel 跳过外网请求）
   - 描述：`gallery.json.desc`
 - **排查提示**：若某张照片在页面显示为「文件名 / 目录名 / 年份 / `无描述 :/`」，优先检查 `photos/gallery.json` 中是否存在对应相对路径键及其字段值（注意大小写、扩展名、编号和斜杠）。
 - **自动清理机制**：`buildGallery` 会自动删除 `photos/gallery.json` 中指向不存在文件的条目，也会清理 `public/generated/` 下不再被引用的 `.webp` 文件。
@@ -76,7 +77,8 @@
   - `scripts/vite-plugin-admin.mjs` 必须保留 `apply: 'serve'` 与本机 `Origin`（`localhost` / `127.0.0.1` / `[::1]`）校验，不得向线上暴露任何写文件接口。
   - 修改 `vite-plugin-admin.mjs` 或 `vite-plugin-gallery.mjs` 时，保持 `scripts/gallery-state.mjs` 的 `adminBusy` / `batchUntil` / `lastAdminWrite` 状态协调，防止批量上传中途触发抢跑重建。
 - **EXIF 与图片处理**：
-  - 调用 `exifr.parse` 或 `sharp` 时，**必须传入 `Buffer` 而非文件路径**，避免未关闭的 `FileHandle` 在高版本 Node 中触发 `ERR_INVALID_STATE`。
+  - 调用 `exifr.parse` / `exifr.gps` 或 `sharp` 时，**必须传入 `Buffer` 而非文件路径**，避免未关闭的 `FileHandle` 在高版本 Node 中触发 `ERR_INVALID_STATE`。
+  - 逆地理编码必须遵守限流（≥ 1.1s）、附带 `User-Agent`、在 CI/Vercel 跳过外网请求，且连续失败时熔断。
 - **可选表情回应**：
   - `VITE_API_BASE` 留空时必须保持不渲染表情组件、不加载 `@fingerprintjs/fingerprintjs`，且不影响站点主功能。
 

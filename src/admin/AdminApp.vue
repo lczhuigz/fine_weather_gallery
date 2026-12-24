@@ -57,6 +57,20 @@
             <label class="flex flex-col gap-1">
               <span class="text-xs c-gray-500 dark:c-gray-400">地点</span>
               <input v-model="item.location" class="field" list="known-locations" placeholder="可留空" />
+              <span class="flex h-4 items-center text-[11px] c-gray-400">
+                <button v-if="item.location && item.locationHint" type="button"
+                  class="ghost hover:c-violet-600 dark:hover:c-violet-400"
+                  @click.prevent="item.location = ''">
+                  清除，改用自动地点
+                </button>
+                <button v-else-if="item.locationHint" type="button"
+                  class="ghost truncate max-w-full hover:c-violet-600 dark:hover:c-violet-400"
+                  title="点一下填入这个地点" @click.prevent="item.location = item.locationHint">
+                  自动：{{ item.locationHint }}
+                </button>
+                <span v-else-if="item.locationLoading">正在识别 EXIF 位置…</span>
+                <span v-else>留空则用 EXIF 位置</span>
+              </span>
             </label>
             <label class="flex flex-col gap-1">
               <span class="text-xs c-gray-500 dark:c-gray-400">日期</span>
@@ -159,6 +173,45 @@ async function exifDateHint(file) {
   return '';
 }
 
+async function exifGpsHint(file) {
+  try {
+    const gps = await exifr.gps(file);
+    if (
+      gps
+      && Number.isFinite(gps.latitude)
+      && Number.isFinite(gps.longitude)
+      && !(gps.latitude === 0 && gps.longitude === 0)
+    ) {
+      return { latitude: gps.latitude, longitude: gps.longitude };
+    }
+  } catch {
+    /* 没有 GPS 就留空 */
+  }
+  return null;
+}
+
+async function resolveLocationHint(id, gps) {
+  if (!gps) return;
+  try {
+    const response = await fetch('/__gallery/geocode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(gps),
+    });
+    const result = await response.json().catch(() => ({}));
+    const target = items.value.find((entry) => entry.id === id);
+    if (!target) return;
+    if (response.ok && result.ok && result.location) {
+      target.locationHint = result.location;
+    }
+  } catch {
+    /* 逆地理编码失败不影响手动填写或保存 */
+  } finally {
+    const target = items.value.find((entry) => entry.id === id);
+    if (target) target.locationLoading = false;
+  }
+}
+
 async function addFiles(fileList) {
   const files = [...fileList].filter((file) => file.type.startsWith('image/'));
   if (!files.length) {
@@ -176,10 +229,11 @@ async function addFiles(fileList) {
     if (duplicated) continue;
 
     // 先把 EXIF 提示算好再入列，直接改已入列的对象不会触发视图更新
-    const dateHint = await exifDateHint(file);
+    const [dateHint, gps] = await Promise.all([exifDateHint(file), exifGpsHint(file)]);
     seq += 1;
+    const id = seq;
     items.value.push({
-      id: seq,
+      id,
       file,
       preview: URL.createObjectURL(file),
       title: '',
@@ -188,7 +242,11 @@ async function addFiles(fileList) {
       desc: '',
       defaultTitle: file.name.replace(/\.[^.]+$/, ''),
       dateHint,
+      locationHint: '',
+      locationLoading: Boolean(gps),
     });
+    // 逆地理编码异步进行（后端有 1 req/s 限流），避免拖入多张时阻塞预览
+    if (gps) resolveLocationHint(id, gps);
   }
 }
 

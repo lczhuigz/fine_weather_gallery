@@ -15,6 +15,7 @@ import path from 'node:path';
 import { encode as encodeBlurHash } from 'blurhash';
 import exifr from 'exifr';
 import sharp from 'sharp';
+import { isValidGps, reverseGeocode, saveGeoCache } from './gallery-geo.mjs';
 
 export const PHOTOS_DIR = 'photos';
 export const CONFIG_FILENAME = 'gallery.json';
@@ -143,6 +144,20 @@ async function readExifDate(source) {
     const date = exif?.DateTimeOriginal ?? exif?.CreateDate ?? exif?.ModifyDate;
     if (!(date instanceof Date) || Number.isNaN(date.getTime())) return null;
     return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+  } catch {
+    return null;
+  }
+}
+
+async function readExifGps(source) {
+  // 同样只传 Buffer，避免未关闭的 FileHandle
+  try {
+    const gps = await exifr.gps(source);
+    if (!isValidGps(gps)) return null;
+    return {
+      latitude: Number(gps.latitude.toFixed(6)),
+      longitude: Number(gps.longitude.toFixed(6)),
+    };
   } catch {
     return null;
   }
@@ -284,6 +299,9 @@ export async function buildGallery(options = {}) {
       const exifDate = touchSame && 'exif' in previous
         ? previous.exif
         : await readExifDate(await getBuffer());
+      const gps = touchSame && 'gps' in previous
+        ? previous.gps
+        : await readExifGps(await getBuffer());
       const nameDate = dateFromFileName(path.basename(abs, ext));
 
       // 显式 date > 目录年份 > EXIF 年份 > 文件名里的日期 > 文件时间
@@ -306,7 +324,13 @@ export async function buildGallery(options = {}) {
       const date = partsToDate(exact) ?? String(year);
       const takenAt = partsToDate(exact) ?? `${year}-01-01`;
       const title = meta.title || stem;
-      const location = meta.location || locationFromPath;
+      // 显式 location > 目录名 > EXIF GPS 逆地理编码
+      let location = meta.location || locationFromPath;
+      let locationFromExif = '';
+      if (!location && gps) {
+        locationFromExif = await reverseGeocode(gps, { root, log });
+        location = locationFromExif;
+      }
       const desc = (meta.desc ?? '').trim();
 
       // ---- 图片产物（按内容哈希缓存）----
@@ -328,6 +352,7 @@ export async function buildGallery(options = {}) {
 
       return {
         rel,
+        locationFromExif,
         entry: {
           id: hash,
           file: rel,
@@ -344,7 +369,7 @@ export async function buildGallery(options = {}) {
           large: `/generated/${largeName}`,
         },
         cacheItem: {
-          hash, size: stat.size, mtimeMs: stat.mtimeMs, width, height, blurHash, exif: exifDate,
+          hash, size: stat.size, mtimeMs: stat.mtimeMs, width, height, blurHash, exif: exifDate, gps,
         },
       };
     } catch (error) {
@@ -356,14 +381,20 @@ export async function buildGallery(options = {}) {
   const photos = prepared.filter(Boolean);
   const nextCache = Object.fromEntries(photos.map((item) => [item.rel, item.cacheItem]));
 
-  // 配置只保留还存在的照片，顺手清掉指向已删除文件的条目
+  // 配置只保留还存在的照片，顺手清掉指向已删除文件的条目；
+  // 若通过 EXIF GPS 自动识别了地点且原先既无配置也无目录地点，写回 gallery.json 保证线上构建一致
   const nextConfig = {};
   for (const item of photos) {
-    if (config[item.rel]) nextConfig[item.rel] = config[item.rel];
+    if (config[item.rel]) {
+      nextConfig[item.rel] = config[item.rel];
+    } else if (item.locationFromExif) {
+      nextConfig[item.rel] = { location: item.locationFromExif };
+    }
   }
   if (await writeGalleryConfig(root, nextConfig)) {
     log.info(`[gallery] 已同步 ${CONFIG_PATH}`);
   }
+  await saveGeoCache(root);
 
   // 清理不再被引用的产物
   const used = new Set(photos.flatMap((item) => [path.basename(item.entry.thumb), path.basename(item.entry.large)]));
@@ -448,7 +479,14 @@ export async function addPhoto(options) {
 
   const userTitle = String(meta.title ?? '').trim();
   const title = userTitle || path.basename(fileName, ext);
-  const location = String(meta.location ?? '').trim();
+  const userLocation = String(meta.location ?? '').trim();
+  let location = userLocation;
+  if (!location) {
+    const gps = await readExifGps(buffer);
+    if (gps) {
+      location = await reverseGeocode(gps, { root });
+    }
+  }
   const desc = String(meta.desc ?? '').trim();
   const date = partsToDate(parseDateParts(meta.date)) ?? '';
 
@@ -472,9 +510,10 @@ export async function addPhoto(options) {
   const rel = toPosix(path.relative(path.join(root, PHOTOS_DIR), target));
 
   // 只有用户真的填了东西才记进配置文件，纯拖拽进来的图不需要任何额外配置
+  // （EXIF 推断的年份/地点已体现在目录层级里）
   const entry = normalizeConfigEntry({
     title: userTitle,
-    location,
+    location: userLocation,
     date,
     desc,
   });

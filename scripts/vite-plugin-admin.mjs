@@ -1,6 +1,7 @@
 /**
  * 只在 `pnpm dev` 下挂载的本地接口：
  *   POST /__gallery/photos    单张上传（写文件 + 记进 gallery.json，不重建）
+ *   POST /__gallery/geocode   GPS 坐标逆地理编码（用于管理页地点提示）
  *   POST /__gallery/finalize  一批传完之后统一重建（生成缩略图 + 刷新模块）
  *
  * 拆成两步是为了支持几十张一起传：逐张请求不会撑爆请求体，
@@ -9,6 +10,7 @@
  * 只用于本机开发：构建产物里没有这些接口。
  */
 import { addPhoto, buildGallery } from './gallery-core.mjs';
+import { isValidGps, reverseGeocode } from './gallery-geo.mjs';
 import { GALLERY_RESOLVED_ID, galleryState } from './gallery-state.mjs';
 
 const MAX_BODY = 64 * 1024 * 1024;
@@ -94,6 +96,31 @@ export default function galleryAdminPlugin() {
         } finally {
           galleryState.adminBusy = false;
           galleryState.lastAdminWrite = Date.now();
+        }
+      });
+
+      // ---- GPS 坐标 → 中文地名（带缓存与限流） ----
+      server.middlewares.use('/__gallery/geocode', async (req, res) => {
+        if (!guard(req, res)) return;
+
+        try {
+          const payload = JSON.parse(await readBody(req));
+          const gps = {
+            latitude: Number(payload?.latitude),
+            longitude: Number(payload?.longitude),
+          };
+          if (!isValidGps(gps)) {
+            sendJson(res, 200, { ok: true, location: '' });
+            return;
+          }
+          const location = await reverseGeocode(gps, {
+            root,
+            allowNetwork: true,
+            log: logger,
+          });
+          sendJson(res, 200, { ok: true, location });
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: error.message });
         }
       });
 
